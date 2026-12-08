@@ -1,0 +1,268 @@
+import CoreGraphics
+import CoreMedia
+import CoreVideo
+import Foundation
+import ScreenCaptureKit
+import VideoToolbox
+
+/// Hardware-accelerated screen capture (ScreenCaptureKit) + VideoToolbox H.264/HEVC encoder
+/// emitting Annex-B access units strictly matching protocol/nex_display_ipc.h VIDEO_AU (0x90).
+final class VideoStreamEngine: NSObject, SCStreamOutput {
+    private var scStream: SCStream?
+    private var vtSession: VTCompressionSession?
+    private let videoQueue = DispatchQueue(label: "com.nex.display.video", qos: .userInteractive)
+    private let stateLock = NSLock()
+
+    private var activeCodec: String = "h264"
+    private var width: Int = 1280
+    private var height: Int = 800
+    private var fps: Int = 30
+    private var bitrateBps: Int = 6_000_000
+    private var paused: Bool = false
+    private var forceNextIDR: Bool = true
+    private var startTimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
+
+    var onEncodedAU: ((_ codec: String, _ isIDR: Bool, _ ptsUs: UInt64, _ durationUs: UInt32, _ width: UInt16, _ height: UInt16, _ annexB: Data) -> Void)?
+
+    static func supportedCodecs() -> [[String: Any]] {
+        [
+            ["codec": "h264", "hardware": true, "software": false, "hw_driver": "videotoolbox", "accel": "hardware", "encoder": "videotoolbox_h264", "priority": 90],
+            ["codec": "h265", "hardware": true, "software": false, "hw_driver": "videotoolbox", "accel": "hardware", "encoder": "videotoolbox_hevc", "priority": 100],
+        ]
+    }
+
+    func start(displayID: String?, codec: String, maxFPS: Int, bitrateBps: Int, width: Int = 0, height: Int = 0) {
+        stop()
+        let disp = InputAndSnapshotController.resolveDisplay(displayID)
+        let targetW = width > 0 ? width : disp.width
+        let targetH = height > 0 ? height : disp.height
+        let normCodec = (codec.lowercased() == "h265" || codec.lowercased() == "hevc") ? "h265" : "h264"
+
+        stateLock.lock()
+        self.activeCodec = normCodec
+        self.width = (targetW / 2) * 2
+        self.height = (targetH / 2) * 2
+        self.fps = max(1, min(60, maxFPS > 0 ? maxFPS : 30))
+        self.bitrateBps = max(500_000, bitrateBps > 0 ? bitrateBps : 6_000_000)
+        self.paused = false
+        self.forceNextIDR = true
+        self.startTimeNs = DispatchTime.now().uptimeNanoseconds
+        stateLock.unlock()
+
+        setupVideoToolbox(width: self.width, height: self.height, codec: normCodec, fps: self.fps, bitrate: self.bitrateBps)
+
+        Task {
+            do {
+                let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+                guard let scDisplay = content.displays.first(where: { $0.displayID == disp.cgID }) ?? content.displays.first else {
+                    return
+                }
+                let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+                let cfg = SCStreamConfiguration()
+                cfg.width = self.width
+                cfg.height = self.height
+                cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                cfg.showsCursor = true
+                cfg.queueDepth = 3
+
+                let stream = SCStream(filter: filter, configuration: cfg, delegate: nil)
+                try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+                try await stream.startCapture()
+                self.setStream(stream)
+            } catch {
+                fputs("NexDisplay SCStream start failed: \(error)\n", stderr)
+            }
+        }
+    }
+
+    private func setStream(_ stream: SCStream) {
+        stateLock.withLock {
+            self.scStream = stream
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        let stream = scStream
+        scStream = nil
+        let vt = vtSession
+        vtSession = nil
+        stateLock.unlock()
+
+        if let s = stream {
+            Task { try? await s.stopCapture() }
+        }
+        if let vt = vt {
+            VTCompressionSessionInvalidate(vt)
+        }
+    }
+
+    func setPaused(_ p: Bool) {
+        stateLock.lock()
+        paused = p
+        if !p { forceNextIDR = true }
+        stateLock.unlock()
+    }
+
+    func requestIDR() {
+        stateLock.lock()
+        forceNextIDR = true
+        stateLock.unlock()
+    }
+
+    func setBitrate(_ bps: Int) {
+        stateLock.lock()
+        bitrateBps = max(300_000, bps)
+        let vt = vtSession
+        stateLock.unlock()
+        if let vt = vt {
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
+        }
+    }
+
+    private func setupVideoToolbox(width: Int, height: Int, codec: String, fps: Int, bitrate: Int) {
+        let codecType: CMVideoCodecType = (codec == "h265") ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
+        var session: VTCompressionSession?
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: codecType,
+            encoderSpecification: nil,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: vtOutputCallback,
+            refcon: refcon,
+            compressionSessionOut: &session
+        )
+        guard status == noErr, let vt = session else {
+            fputs("NexDisplay VTCompressionSessionCreate failed: \(status)\n", stderr)
+            return
+        }
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrate))
+        if codec == "h264" {
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        } else {
+            VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
+        }
+        VTCompressionSessionPrepareToEncodeFrames(vt)
+
+        stateLock.lock()
+        vtSession = vt
+        stateLock.unlock()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        else { return }
+
+        stateLock.lock()
+        let isPaused = paused
+        let vt = vtSession
+        let wantIDR = forceNextIDR
+        if wantIDR { forceNextIDR = false }
+        let curFPS = fps
+        stateLock.unlock()
+
+        if isPaused { return }
+        guard let vt = vt else { return }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, curFPS)))
+        var frameProps: CFDictionary? = nil
+        if wantIDR {
+            let dict: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue as Any]
+            frameProps = dict as CFDictionary
+        }
+        VTCompressionSessionEncodeFrame(vt, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: dur, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
+        guard let dataBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]]
+        let notSync = (attachments?.first?[kCMSampleAttachmentKey_NotSync] as? Bool) ?? false
+        let isIDR = !notSync
+
+        stateLock.lock()
+        let codec = activeCodec
+        let w = UInt16(width)
+        let h = UInt16(height)
+        let curFPS = fps
+        let startNs = startTimeNs
+        let callback = onEncodedAU
+        stateLock.unlock()
+
+        guard let cb = callback else { return }
+
+        var annexB = Data()
+        let startCode: [UInt8] = [0x00, 0x00, 0x00, 0x01]
+
+        // Prepend SPS/PPS (H.264) or VPS/SPS/PPS (HEVC) on every IDR frame for WebRTC decoding.
+        if isIDR, let fmt = CMSampleBufferGetFormatDescription(sampleBuffer) {
+            if codec == "h265" {
+                var paramCount = 0
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil)
+                for idx in 0..<paramCount {
+                    var ptr: UnsafePointer<UInt8>?
+                    var size = 0
+                    if CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                       let p = ptr {
+                        annexB.append(contentsOf: startCode)
+                        annexB.append(p, count: size)
+                    }
+                }
+            } else {
+                var paramCount = 0
+                CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: 0, parameterSetPointerOut: nil, parameterSetSizeOut: nil, parameterSetCountOut: &paramCount, nalUnitHeaderLengthOut: nil)
+                for idx in 0..<paramCount {
+                    var ptr: UnsafePointer<UInt8>?
+                    var size = 0
+                    if CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, parameterSetIndex: idx, parameterSetPointerOut: &ptr, parameterSetSizeOut: &size, parameterSetCountOut: nil, nalUnitHeaderLengthOut: nil) == noErr,
+                       let p = ptr {
+                        annexB.append(contentsOf: startCode)
+                        annexB.append(p, count: size)
+                    }
+                }
+            }
+        }
+
+        // Convert length-prefixed AVCC/HVCC NAL units into Annex-B start-code stream.
+        var totalLen = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(dataBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &totalLen, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
+              let base = dataPtr
+        else { return }
+
+        var offset = 0
+        while offset + 4 <= totalLen {
+            var nalLenBE: UInt32 = 0
+            memcpy(&nalLenBE, base.advanced(by: offset), 4)
+            let nalLen = Int(UInt32(bigEndian: nalLenBE))
+            offset += 4
+            if nalLen <= 0 || offset + nalLen > totalLen { break }
+            annexB.append(contentsOf: startCode)
+            base.advanced(by: offset).withMemoryRebound(to: UInt8.self, capacity: nalLen) { u8 in
+                annexB.append(u8, count: nalLen)
+            }
+            offset += nalLen
+        }
+
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let ptsUs = (nowNs >= startNs) ? (nowNs - startNs) / 1000 : 0
+        let durUs = UInt32(1_000_000 / max(1, curFPS))
+        cb(codec, isIDR, ptsUs, durUs, w, h, annexB)
+    }
+}
+
+private let vtOutputCallback: VTCompressionOutputCallback = { refcon, _, status, _, sampleBuffer in
+    guard status == noErr, let refcon = refcon, let sb = sampleBuffer else { return }
+    let engine = Unmanaged<VideoStreamEngine>.fromOpaque(refcon).takeUnretainedValue()
+    engine.handleEncodedSampleBuffer(sb)
+}
