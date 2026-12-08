@@ -191,6 +191,8 @@ final class DisplayIPCServer {
                 "encoder_name": codec == "h265" ? "videotoolbox_hevc" : "videotoolbox_h264",
                 "logical_width": disp.width,
                 "logical_height": disp.height,
+                "physical_width": disp.physicalWidth,
+                "physical_height": disp.physicalHeight,
                 "scale_factor": disp.scaleFactor,
                 "codecs": VideoStreamEngine.supportedCodecs(),
                 "displays": displays,

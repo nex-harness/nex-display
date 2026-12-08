@@ -39,17 +39,35 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
     func start(displayID: String?, codec: String, maxFPS: Int, bitrateBps: Int, width: Int = 0, height: Int = 0, startPaused: Bool = false) {
         stop()
         let disp = InputAndSnapshotController.resolveDisplay(displayID)
-        let targetW = width > 0 ? width : disp.width
-        let targetH = height > 0 ? height : disp.height
+        // Use native backing pixel dimensions on HiDPI displays (e.g. 3840x2160 on 4K Retina @2x)
+        // so text and UI render razor-sharp instead of downscaling to logical points (1920x1080).
+        let nativeW = disp.physicalWidth > 0 ? disp.physicalWidth : disp.width
+        let nativeH = disp.physicalHeight > 0 ? disp.physicalHeight : disp.height
+        let targetW = width > 0 ? width : nativeW
+        let targetH = height > 0 ? height : nativeH
         let normCodec = (codec.lowercased() == "h265" || codec.lowercased() == "hevc") ? "h265" : "h264"
+
+        let alignedW = max(320, (targetW / 2) * 2)
+        let alignedH = max(240, (targetH / 2) * 2)
+        let clampedFPS = max(1, min(60, maxFPS > 0 ? maxFPS : 30))
+        // Scale bitrate floor for HiDPI / 4K streams so high pixel counts stay crisp.
+        let defaultBitrate: Int
+        if alignedW * alignedH >= 3840 * 2160 {
+            defaultBitrate = 18_000_000
+        } else if alignedW * alignedH >= 2560 * 1440 {
+            defaultBitrate = 12_000_000
+        } else {
+            defaultBitrate = 6_000_000
+        }
+        let effBitrate = max(500_000, bitrateBps > 0 ? max(bitrateBps, defaultBitrate) : defaultBitrate)
 
         stateLock.lock()
         self.activeDisplayID = displayID
         self.activeCodec = normCodec
-        self.width = max(320, (targetW / 2) * 2)
-        self.height = max(240, (targetH / 2) * 2)
-        self.fps = max(1, min(60, maxFPS > 0 ? maxFPS : 30))
-        self.bitrateBps = max(500_000, bitrateBps > 0 ? bitrateBps : 6_000_000)
+        self.width = alignedW
+        self.height = alignedH
+        self.fps = clampedFPS
+        self.bitrateBps = effBitrate
         self.paused = startPaused
         self.forceNextIDR = true
         self.startTimeNs = DispatchTime.now().uptimeNanoseconds
@@ -67,6 +85,7 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
                 let cfg = SCStreamConfiguration()
                 cfg.width = self.width
                 cfg.height = self.height
+                cfg.scalesToFit = true
                 cfg.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(self.fps))
                 cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
                 cfg.showsCursor = true

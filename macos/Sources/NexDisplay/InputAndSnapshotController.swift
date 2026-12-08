@@ -9,8 +9,10 @@ struct DisplayDescriptor {
     let name: String
     let x: Int
     let y: Int
-    let width: Int
-    let height: Int
+    let width: Int           // logical points
+    let height: Int          // logical points
+    let physicalWidth: Int   // backing pixels (e.g. 3840 on 4K HiDPI)
+    let physicalHeight: Int  // backing pixels (e.g. 2160 on 4K HiDPI)
     let scaleFactor: Double
     let primary: Bool
 
@@ -22,6 +24,8 @@ struct DisplayDescriptor {
             "y": y,
             "width": width,
             "height": height,
+            "physical_width": physicalWidth,
+            "physical_height": physicalHeight,
             "scale_factor": scaleFactor,
             "primary": primary,
         ]
@@ -44,21 +48,39 @@ final class InputAndSnapshotController {
         "home": 115, "end": 119, "pageup": 116, "pagedown": 121, "forwarddelete": 117
     ]
 
+    private static func backingPixelSize(for cgID: CGDirectDisplayID, logicalW: Int, logicalH: Int, scaleFactor: Double) -> (Int, Int) {
+        if let mode = CGDisplayCopyDisplayMode(cgID) {
+            let pw = mode.pixelWidth
+            let ph = mode.pixelHeight
+            if pw > 0 && ph > 0 {
+                return (pw, ph)
+            }
+        }
+        let s = max(1.0, scaleFactor)
+        return (Int((Double(logicalW) * s).rounded()), Int((Double(logicalH) * s).rounded()))
+    }
+
     static func listDisplays() -> [DisplayDescriptor] {
         var result: [DisplayDescriptor] = []
         let mainID = CGMainDisplayID()
         let screens = NSScreen.screens
         if screens.isEmpty {
             let bounds = CGDisplayBounds(mainID)
+            let lw = Int(bounds.size.width)
+            let lh = Int(bounds.size.height)
+            let (pw, ph) = backingPixelSize(for: mainID, logicalW: lw, logicalH: lh, scaleFactor: 2.0)
+            let sf = lw > 0 ? max(1.0, Double(pw) / Double(lw)) : 2.0
             result.append(DisplayDescriptor(
                 id: String(mainID),
                 cgID: mainID,
                 name: "Main Display",
                 x: Int(bounds.origin.x),
                 y: Int(bounds.origin.y),
-                width: Int(bounds.size.width),
-                height: Int(bounds.size.height),
-                scaleFactor: 2.0,
+                width: lw,
+                height: lh,
+                physicalWidth: pw,
+                physicalHeight: ph,
+                scaleFactor: sf,
                 primary: true
             ))
             return result
@@ -66,15 +88,21 @@ final class InputAndSnapshotController {
         for (idx, screen) in screens.enumerated() {
             let num = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? mainID
             let bounds = CGDisplayBounds(num)
+            let lw = Int(bounds.size.width)
+            let lh = Int(bounds.size.height)
+            let sf = Double(screen.backingScaleFactor)
+            let (pw, ph) = backingPixelSize(for: num, logicalW: lw, logicalH: lh, scaleFactor: sf)
             result.append(DisplayDescriptor(
                 id: String(num),
                 cgID: num,
                 name: screen.localizedName.isEmpty ? "Display \(idx + 1)" : screen.localizedName,
                 x: Int(bounds.origin.x),
                 y: Int(bounds.origin.y),
-                width: Int(bounds.size.width),
-                height: Int(bounds.size.height),
-                scaleFactor: Double(screen.backingScaleFactor),
+                width: lw,
+                height: lh,
+                physicalWidth: pw,
+                physicalHeight: ph,
+                scaleFactor: sf,
                 primary: num == mainID
             ))
         }
