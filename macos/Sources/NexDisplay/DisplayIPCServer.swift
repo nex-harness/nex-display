@@ -13,6 +13,7 @@ final class DisplayIPCServer {
     private var listenFD: Int32 = -1
     private var activeClientFD: Int32 = -1
     private var activeDisplayID: String?
+    private var hasInitialized = false
     private var running = false
 
     var onClientCountChange: ((Int) -> Void)?
@@ -148,6 +149,7 @@ final class DisplayIPCServer {
 
         defer {
             engine.stop()
+            hasInitialized = false
             writeLock.lock()
             if activeClientFD == fd { activeClientFD = -1 }
             writeLock.unlock()
@@ -201,8 +203,9 @@ final class DisplayIPCServer {
             ]
             sendData(NexIPCWire.encodeJSONFrame(type: .ready, object: ready), fd: fd)
             if perms.screenCapture {
-                engine.start(displayID: displayID, codec: codec, maxFPS: maxFPS, bitrateBps: bitrate, width: reqW, height: reqH)
-                engine.setPaused(true) // stay paused until WebRTC/client unpauses
+                let keepPaused = hasInitialized ? engine.isPaused() : true
+                hasInitialized = true
+                engine.start(displayID: displayID, codec: codec, maxFPS: maxFPS, bitrateBps: bitrate, width: reqW, height: reqH, startPaused: keepPaused)
             }
 
         case .stop:
@@ -223,8 +226,20 @@ final class DisplayIPCServer {
                 engine.setBitrate(Int(bps))
             }
 
-        case .setFPS, .resize:
-            break
+        case .setFPS:
+            if frame.payload.count >= 2 {
+                let newFPS = frame.payload.withUnsafeBytes { UInt16(littleEndian: $0.loadUnaligned(as: UInt16.self)) }
+                engine.setFPS(Int(newFPS))
+            }
+
+        case .resize:
+            if let obj = (try? JSONSerialization.jsonObject(with: frame.payload)) as? [String: Any] {
+                let w = (obj["width"] as? Int) ?? 0
+                let h = (obj["height"] as? Int) ?? 0
+                if w > 0 && h > 0 {
+                    engine.resize(width: w, height: h)
+                }
+            }
 
         case .inputMouse:
             if let pkt = NexMousePacket.decode(frame.payload) {

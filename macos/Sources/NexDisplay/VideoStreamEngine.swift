@@ -13,6 +13,7 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
     private let videoQueue = DispatchQueue(label: "com.nex.display.video", qos: .userInteractive)
     private let stateLock = NSLock()
 
+    private var activeDisplayID: String?
     private var activeCodec: String = "h264"
     private var width: Int = 1280
     private var height: Int = 800
@@ -31,7 +32,11 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
         ]
     }
 
-    func start(displayID: String?, codec: String, maxFPS: Int, bitrateBps: Int, width: Int = 0, height: Int = 0) {
+    func isPaused() -> Bool {
+        stateLock.withLock { paused }
+    }
+
+    func start(displayID: String?, codec: String, maxFPS: Int, bitrateBps: Int, width: Int = 0, height: Int = 0, startPaused: Bool = false) {
         stop()
         let disp = InputAndSnapshotController.resolveDisplay(displayID)
         let targetW = width > 0 ? width : disp.width
@@ -39,12 +44,13 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
         let normCodec = (codec.lowercased() == "h265" || codec.lowercased() == "hevc") ? "h265" : "h264"
 
         stateLock.lock()
+        self.activeDisplayID = displayID
         self.activeCodec = normCodec
-        self.width = (targetW / 2) * 2
-        self.height = (targetH / 2) * 2
+        self.width = max(320, (targetW / 2) * 2)
+        self.height = max(240, (targetH / 2) * 2)
         self.fps = max(1, min(60, maxFPS > 0 ? maxFPS : 30))
         self.bitrateBps = max(500_000, bitrateBps > 0 ? bitrateBps : 6_000_000)
-        self.paused = false
+        self.paused = startPaused
         self.forceNextIDR = true
         self.startTimeNs = DispatchTime.now().uptimeNanoseconds
         stateLock.unlock()
@@ -119,6 +125,22 @@ final class VideoStreamEngine: NSObject, SCStreamOutput {
         if let vt = vt {
             VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bps))
         }
+    }
+
+    func setFPS(_ newFPS: Int) {
+        let clamped = max(1, min(60, newFPS))
+        let snap = stateLock.withLock { () -> (String?, String, Int, Int, Int, Bool) in
+            self.fps = clamped
+            return (self.activeDisplayID, self.activeCodec, self.bitrateBps, self.width, self.height, self.paused)
+        }
+        start(displayID: snap.0, codec: snap.1, maxFPS: clamped, bitrateBps: snap.2, width: snap.3, height: snap.4, startPaused: snap.5)
+    }
+
+    func resize(width newW: Int, height newH: Int) {
+        let snap = stateLock.withLock { () -> (String?, String, Int, Int, Bool) in
+            (self.activeDisplayID, self.activeCodec, self.fps, self.bitrateBps, self.paused)
+        }
+        start(displayID: snap.0, codec: snap.1, maxFPS: snap.2, bitrateBps: snap.3, width: newW, height: newH, startPaused: snap.4)
     }
 
     private func setupVideoToolbox(width: Int, height: Int, codec: String, fps: Int, bitrate: Int) {
