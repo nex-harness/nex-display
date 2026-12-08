@@ -11,6 +11,7 @@ zig-out/
 
 # Swift / macOS
 .build/
+.build-*/
 .swiftpm/
 *.xcodeproj/
 *.xcworkspace/

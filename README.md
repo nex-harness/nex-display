@@ -27,6 +27,30 @@
 - [02. Local Binary IPC Protocol](docs/02-ipc-protocol.md)
 - [03. Linux Headless Wayland Adaptor (Zig + `libwayland-server`)](docs/03-linux-wayland-adaptor.md)
 
+## Release, Signing & Notarization
+
+Releases are built automatically via `.github/workflows/release.yml` on `v*` tags (or manual `workflow_dispatch`).
+
+To enable macOS Developer ID signing & Apple notarization in GitHub Actions, configure the same repository variable & secrets as `nex-harness/Nex`:
+
+- **Variable**: `NEX_ENABLE_MAC_SIGN=1`
+- **Secrets**:
+  - `APPLE_CERT_P12` (base64-encoded Developer ID Application `.p12`)
+  - `APPLE_CERT_PASSWORD`
+  - `APPLE_SIGNING_IDENTITY` (e.g. `Developer ID Application: ...`)
+  - `APPLE_ID`
+  - `APPLE_TEAM_ID`
+  - `APPLE_APP_SPECIFIC_PASSWORD`
+
+Local signed + notarized macOS build example:
+
+```bash
+VERSION=0.1.0 MACOS_ARCH=universal CREATE_DMG=1 CREATE_ZIP=1 NOTARIZE=1 \
+  APPLE_SIGNING_IDENTITY="Developer ID Application: ..." \
+  APPLE_ID="..." APPLE_TEAM_ID="..." APPLE_APP_SPECIFIC_PASSWORD="..." \
+  ./scripts/build-macos-app.sh
+```
+
 ## Status
 
-Currently in **Phase 0 (Architecture & Protocol Spec)**. See the roadmap in [docs/01-architecture-and-backends.md](docs/01-architecture-and-backends.md).
+Currently in **Phase 1+ (macOS `NexDisplay.app` + Linux/Windows adaptors & automated signed releases)**. See the roadmap in [docs/01-architecture-and-backends.md](docs/01-architecture-and-backends.md).

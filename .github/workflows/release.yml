@@ -1,0 +1,209 @@
+name: Build and Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override for manual runs (e.g. 0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  VERSION_FALLBACK: "0.1.0"
+
+jobs:
+  resolve-version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Resolve Version
+        id: version
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            VER="${TAG#v}"
+          elif [ -n "${{ github.event.inputs.version }}" ]; then
+            VER="${{ github.event.inputs.version }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+          else
+            VER="${VERSION_FALLBACK}-dev+${GITHUB_SHA::7}"
+            TAG="v${VER}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version=${VER} tag=${TAG}"
+
+  macos-app:
+    needs: resolve-version
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Import macOS Signing Certificate
+        if: vars.NEX_ENABLE_MAC_SIGN == '1'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+          KEYCHAIN=build.keychain-db
+          echo "$APPLE_CERT_P12" | base64 --decode -o /tmp/nex-display-signing.p12
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import /tmp/nex-display-signing.p12 -k "$KEYCHAIN" -P "$APPLE_CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm -f /tmp/nex-display-signing.p12
+
+      - name: Build, Sign & Notarize NexDisplay.app (universal + arm64/x86_64)
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          MACOS_ARCH: universal
+          CREATE_DMG: "1"
+          CREATE_ZIP: "1"
+          NOTARIZE: ${{ vars.NEX_ENABLE_MAC_SIGN == '1' && '1' || '0' }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.NEX_ENABLE_MAC_SIGN == '1' && secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-macos-app.sh
+          TAG="${{ needs.resolve-version.outputs.tag }}"
+          mkdir -p dist/artifacts
+          DMG_PATH="dist/artifacts/NexDisplay-${TAG}-darwin-universal.dmg" \
+          ZIP_PATH="dist/artifacts/NexDisplay-${TAG}-darwin-universal.app.zip" \
+            ./scripts/build-macos-app.sh
+          # Stable unversioned aliases for /releases/latest/download/
+          cp "dist/artifacts/NexDisplay-${TAG}-darwin-universal.dmg" "dist/artifacts/NexDisplay-darwin-universal.dmg"
+          cp "dist/artifacts/NexDisplay-${TAG}-darwin-universal.app.zip" "dist/artifacts/NexDisplay-darwin-universal.app.zip"
+          ls -lh dist/artifacts/
+
+      - name: Clean Up Signing Keychain
+        if: always() && vars.NEX_ENABLE_MAC_SIGN == '1'
+        run: |
+          security delete-keychain build.keychain-db 2>/dev/null || true
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: dist/artifacts/*
+
+  linux-windows:
+    needs: resolve-version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go (if Go adaptor present)
+        if: hashFiles('go.mod') != ''
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Zig (if Zig adaptor present)
+        if: hashFiles('linux/build.zig') != ''
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Build Linux & Windows Adaptors
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/artifacts
+
+          if [ -f "linux/build.zig" ] && [ -x "scripts/build-deps.sh" ]; then
+            echo "==> Building Zig/C native adaptors"
+            ./scripts/build-deps.sh linux-amd64 linux-arm64 windows-amd64
+            (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.28 && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-amd64)
+            (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu.2.28 && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-arm64)
+            if [ -f "windows/build.zig" ]; then
+              (cd windows && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu && cp zig-out/bin/nex-display.exe ../dist/artifacts/nex-display-windows-amd64.exe)
+            fi
+          elif [ -f "go.mod" ] && [ -f "cmd/nex-display/main.go" ]; then
+            echo "==> Testing & building pure-Go Linux/Windows adaptors"
+            CGO_ENABLED=0 go test ./...
+            chmod +x scripts/build-cross.sh
+            ./scripts/build-cross.sh
+            cp dist/nex-display-linux-amd64 dist/artifacts/nex-display-linux-amd64
+            cp dist/nex-display-linux-arm64 dist/artifacts/nex-display-linux-arm64
+            cp dist/nex-display-windows-amd64.exe dist/artifacts/nex-display-windows-amd64.exe
+            cp dist/nex-display-windows-arm64.exe dist/artifacts/nex-display-windows-arm64.exe
+          else
+            echo "::warning::No Linux/Windows adaptor sources found; skipping cross-platform binaries."
+          fi
+
+          # Produce versioned copies alongside unversioned /releases/latest/download/ names expected by nex-runner
+          for f in nex-display-linux-amd64 nex-display-linux-arm64 nex-display-windows-amd64.exe nex-display-windows-arm64.exe; do
+            if [ -f "dist/artifacts/$f" ]; then
+              if [[ "$f" == *.exe ]]; then
+                base="${f%.exe}"
+                cp "dist/artifacts/$f" "dist/artifacts/${base/nex-display-/nex-display-${TAG}-}.exe"
+              else
+                cp "dist/artifacts/$f" "dist/artifacts/${f/nex-display-/nex-display-${TAG}-}"
+              fi
+            fi
+          done
+          ls -lh dist/artifacts/
+
+      - name: Upload Linux & Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-windows-artifacts
+          path: dist/artifacts/*
+          if-no-files-found: warn
+
+  release:
+    needs: [resolve-version, macos-app, linux-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/artifacts
+          pattern: "*-artifacts"
+          merge-multiple: true
+
+      - name: Generate Checksums & Release Metadata
+        env:
+          VERSION: ${{ needs.resolve-version.outputs.version }}
+          TAG: ${{ needs.resolve-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cd dist/artifacts
+          cat > latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "tag": "${TAG}",
+            "published_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "repo": "${GITHUB_REPOSITORY}"
+          }
+          EOF
+          sha256sum * > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/artifacts/*
+          generate_release_notes: true
