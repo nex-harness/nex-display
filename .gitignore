@@ -1,0 +1,26 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Zig
+.zig-cache/
+zig-out/
+
+# Swift / macOS
+.build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+
+# Build artifacts & vendor caches
+dist/
+build/
+vendor/
+*.o
+*.a
+*.so
+*.dylib
+*.exe
