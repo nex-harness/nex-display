@@ -147,8 +147,9 @@ struct NexDisplayEntry {
     private static func printProbeJSON() {
         let perms = PermissionsManager.current()
         let displays = InputAndSnapshotController.listDisplays().map { $0.toDict() }
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
         let probe: [String: Any] = [
-            "version": "0.1.0",
+            "version": version,
             "platform": "darwin",
             "arch": "arm64",
             "backend": "macos_sck",

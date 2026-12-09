@@ -191,8 +191,9 @@ final class DisplayIPCServer {
             let perms = PermissionsManager.current()
             let displays = InputAndSnapshotController.listDisplays().map { $0.toDict() }
 
+            let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.1.0"
             let ready: [String: Any] = [
-                "version": "0.1.0",
+                "version": version,
                 "backend": "macos_sck",
                 "has_gpu": true,
                 "codec": codec == "h265" ? "h265" : "h264",

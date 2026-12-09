@@ -302,6 +302,10 @@ typedef struct {
     uint64_t qpc_freq;
 } nex_win_app_t;
 
+static void wake_display_win(void) {
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+}
+
 static uint64_t qpc_us(uint64_t freq) {
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
@@ -743,6 +747,7 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
     const char *js = (const char *)payload;
     switch (msg_type) {
         case NEX_IPC_INIT: {
+            wake_display_win();
             int64_t req_w = 0, req_h = 0, fps = 30, br = 4000000;
             char disp_id[64] = "";
             json_get_int(js, len, "width", &req_w);
@@ -877,11 +882,13 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
                 app->paused = payload[0] ? 1 : 0;
                 if (!app->paused) app->force_idr = 1;
                 LeaveCriticalSection(&app->state_cs);
+                if (payload[0] == 0) wake_display_win();
             }
             break;
 
         case NEX_IPC_INPUT_MOUSE:
             if (len >= 20) {
+                wake_display_win();
                 EnterCriticalSection(&app->state_cs);
                 nex_monitor_t mon = app->active_mon;
                 LeaveCriticalSection(&app->state_cs);
@@ -893,6 +900,7 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
 
         case NEX_IPC_INPUT_KEY:
             if (len > 0) {
+                wake_display_win();
                 char code[64] = "";
                 int down = 0;
                 json_get_string(js, len, "code", code, sizeof(code));
@@ -902,7 +910,10 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
             break;
 
         case NEX_IPC_INPUT_TEXT:
-            if (len > 0) inject_text_win(js, len);
+            if (len > 0) {
+                wake_display_win();
+                inject_text_win(js, len);
+            }
             break;
 
         case NEX_IPC_CLIPBOARD_SET:
