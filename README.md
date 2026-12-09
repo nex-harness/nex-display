@@ -12,7 +12,7 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Linux** (`amd64` / `arm64`) | **Zig** | Bare `libwayland-server` headless compositor (`wl_shm` + `zwp_linux_dmabuf_v1`) | Static `OpenH264` / `kvazaar` / `SVT-AV1` + runtime `dlopen` VA-API & NVENC | Native Wayland `wl_seat` + `zwp_text_input_v3` | Single binary, baseline `glibc 2.28`, zero 3rd-party `.so` |
 | **macOS** (`arm64` / `amd64`) | **Swift** | `ScreenCaptureKit` (physical display & per-window capture) | `VideoToolbox` hardware H.264 / HEVC | `CGEvent` + Unicode text injection | System Frameworks only |
-| **Windows** (`amd64`) | **Zig / C++** | `Windows.Graphics.Capture` / `DXGI Desktop Duplication` | `MediaFoundation` (NVENC / QSV / AMF) + software fallback | `SendInput` + `KEYEVENTF_UNICODE` | Static CRT, system DLLs only |
+| **Windows** (`amd64`) | **Zig / C** | GDI `BitBlt` (`CAPTUREBLT`, multi-monitor DPI-aware) | Static `OpenH264` + `libyuv` (`ARGBToI420`) | `SendInput` + `KEYEVENTF_UNICODE` | Static CRT, system DLLs only |
 
 ## Key Design Properties
 

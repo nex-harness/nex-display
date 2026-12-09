@@ -110,17 +110,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Go (if Go adaptor present)
-        if: hashFiles('go.mod') != ''
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-
-      - name: Setup Zig (if Zig adaptor present)
-        if: hashFiles('linux/build.zig') != ''
+      - name: Setup Zig
         uses: mlugg/setup-zig@v2
         with:
-          version: 0.14.1
+          version: 0.17.1
+
+      - name: Install Native Build Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build meson nasm autoconf automake libtool pkg-config libexpat1-dev binutils
 
       - name: Build Linux & Windows Adaptors
         env:
@@ -130,26 +128,32 @@ jobs:
           set -euo pipefail
           mkdir -p dist/artifacts
 
-          if [ -f "linux/build.zig" ] && [ -x "scripts/build-deps.sh" ]; then
-            echo "==> Building Zig/C native adaptors"
-            ./scripts/build-deps.sh linux-amd64 linux-arm64 windows-amd64
-            (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.28 && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-amd64)
-            (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu.2.28 && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-arm64)
-            if [ -f "windows/build.zig" ]; then
-              (cd windows && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu && cp zig-out/bin/nex-display.exe ../dist/artifacts/nex-display-windows-amd64.exe)
-            fi
-          elif [ -f "go.mod" ] && [ -f "cmd/nex-display/main.go" ]; then
-            echo "==> Testing & building pure-Go Linux/Windows adaptors"
-            CGO_ENABLED=0 go test ./...
-            chmod +x scripts/build-cross.sh
-            ./scripts/build-cross.sh
-            cp dist/nex-display-linux-amd64 dist/artifacts/nex-display-linux-amd64
-            cp dist/nex-display-linux-arm64 dist/artifacts/nex-display-linux-arm64
-            cp dist/nex-display-windows-amd64.exe dist/artifacts/nex-display-windows-amd64.exe
-            cp dist/nex-display-windows-arm64.exe dist/artifacts/nex-display-windows-arm64.exe
-          else
-            echo "::warning::No Linux/Windows adaptor sources found; skipping cross-platform binaries."
-          fi
+          echo "==> Building static dependencies and Zig/C native adaptors"
+          chmod +x scripts/build-deps.sh
+          ./scripts/build-deps.sh linux-amd64 linux-arm64 windows-amd64
+          (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-linux-gnu.2.28 -Dversion="${VERSION}" && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-amd64)
+          (cd linux && zig build -Doptimize=ReleaseFast -Dtarget=aarch64-linux-gnu.2.28 -Dversion="${VERSION}" && cp zig-out/bin/nex-display ../dist/artifacts/nex-display-linux-arm64)
+          (cd windows && zig build -Doptimize=ReleaseFast -Dtarget=x86_64-windows-gnu -Dversion="${VERSION}" && cp zig-out/bin/nex-display.exe ../dist/artifacts/nex-display-windows-amd64.exe)
+
+          echo "==> Verifying GLIBC <= 2.28 & zero 3rd-party shared library dependencies"
+          python3 - <<'PYEOF'
+          import re, subprocess, sys
+          allowed_needed = {"libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2", "ld-linux-x86-64.so.2", "ld-linux-aarch64.so.1"}
+          for path in ["dist/artifacts/nex-display-linux-amd64", "dist/artifacts/nex-display-linux-arm64"]:
+              out = subprocess.check_output(["objdump", "-p", path], text=True)
+              needed = set(re.findall(r"NEEDED\s+(\S+)", out))
+              extra = needed - allowed_needed
+              if extra:
+                  print(f"ERROR: {path} has unexpected NEEDED libs: {extra}", file=sys.stderr)
+                  sys.exit(1)
+              glibcs = sorted(set(re.findall(r"GLIBC_(\d+\.\d+(?:\.\d+)?)", out)), key=lambda v: tuple(int(x) for x in v.split(".")))
+              for gv in glibcs:
+                  parts = tuple(int(x) for x in gv.split("."))
+                  if parts[:2] > (2, 28):
+                      print(f"ERROR: {path} requires GLIBC_{gv} > 2.28", file=sys.stderr)
+                      sys.exit(1)
+              print(f"OK {path}: NEEDED={sorted(needed)} max_glibc={glibcs[-1] if glibcs else 'none'}")
+          PYEOF
 
           # Produce versioned copies alongside unversioned /releases/latest/download/ names expected by nex-runner
           for f in nex-display-linux-amd64 nex-display-linux-arm64 nex-display-windows-amd64.exe nex-display-windows-arm64.exe; do
