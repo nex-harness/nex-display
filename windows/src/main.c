@@ -290,6 +290,8 @@ typedef struct {
     nex_monitor_t active_mon;
 
     nex_win_encoder_t *enc;
+    int enc_w;
+    int enc_h;
     int max_fps;
     uint32_t bitrate_bps;
     int paused;
@@ -336,6 +338,27 @@ static void ipc_send_error(nex_win_app_t *app, const char *code, const char *msg
     if (n > 0) ipc_send(app, NEX_IPC_ERROR, 0, NULL, 0, json, (size_t)n);
 }
 
+static void draw_cursor_on_dc(HDC hdc_mem, const nex_monitor_t *mon) {
+    CURSORINFO ci;
+    memset(&ci, 0, sizeof(ci));
+    ci.cbSize = sizeof(ci);
+    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return;
+
+    int cx = ci.ptScreenPos.x - mon->x;
+    int cy = ci.ptScreenPos.y - mon->y;
+    if (cx < -64 || cy < -64 || cx > mon->w + 64 || cy > mon->h + 64) return;
+
+    ICONINFO ii;
+    memset(&ii, 0, sizeof(ii));
+    if (GetIconInfo(ci.hCursor, &ii)) {
+        cx -= (int)ii.xHotspot;
+        cy -= (int)ii.yHotspot;
+        if (ii.hbmMask) DeleteObject(ii.hbmMask);
+        if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    }
+    DrawIconEx(hdc_mem, cx, cy, ci.hCursor, 0, 0, 0, NULL, DI_NORMAL);
+}
+
 static int capture_gdi_bgra(const nex_monitor_t *mon, uint8_t **out_bgra, int *out_w, int *out_h) {
     int w = mon->w > 0 ? mon->w : 1280;
     int h = mon->h > 0 ? mon->h : 720;
@@ -371,6 +394,9 @@ static int capture_gdi_bgra(const nex_monitor_t *mon, uint8_t **out_bgra, int *o
     if (!ok) {
         ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, mon->x, mon->y, SRCCOPY);
     }
+    if (ok) {
+        draw_cursor_on_dc(hdc_mem, mon);
+    }
 
     uint8_t *copy = NULL;
     if (ok) {
@@ -395,6 +421,14 @@ static DWORD WINAPI capture_thread_proc(LPVOID arg) {
     nex_win_app_t *app = (nex_win_app_t *)arg;
     nex_win_au_t au = {0};
 
+    HDC hdc_screen = NULL;
+    HDC hdc_mem = NULL;
+    HBITMAP hbmp = NULL;
+    HGDIOBJ old_obj = NULL;
+    void *dib_bits = NULL;
+    int dib_w = 0;
+    int dib_h = 0;
+
     while (!app->quit) {
         EnterCriticalSection(&app->state_cs);
         int paused = app->paused;
@@ -402,36 +436,77 @@ static DWORD WINAPI capture_thread_proc(LPVOID arg) {
         nex_monitor_t mon = app->active_mon;
         int force_idr = app->force_idr;
         app->force_idr = 0;
-        nex_win_encoder_t *enc = app->enc;
+        int has_enc = (app->enc != NULL);
         LeaveCriticalSection(&app->state_cs);
 
-        if (paused || !enc) {
+        if (paused || !has_enc) {
             Sleep(25);
             continue;
         }
 
-        uint64_t t0 = qpc_us(app->qpc_freq);
-        uint8_t *bgra = NULL;
-        int fw = 0, fh = 0;
-        if (capture_gdi_bgra(&mon, &bgra, &fw, &fh) == 0 && bgra) {
-            EnterCriticalSection(&app->state_cs);
-            int got = 0;
-            if (app->enc) {
-                got = nex_win_encoder_encode_bgra(app->enc, bgra, fw * 4, fw, fh, t0, force_idr, &au);
+        int w = mon.w > 0 ? mon.w : 1280;
+        int h = mon.h > 0 ? mon.h : 720;
+        if (!hdc_screen) hdc_screen = GetDC(NULL);
+        if (hdc_screen && !hdc_mem) hdc_mem = CreateCompatibleDC(hdc_screen);
+        if (hdc_screen && hdc_mem && (dib_w != w || dib_h != h || !hbmp || !dib_bits)) {
+            if (old_obj && hbmp) {
+                SelectObject(hdc_mem, old_obj);
+                old_obj = NULL;
             }
-            LeaveCriticalSection(&app->state_cs);
-            free(bgra);
+            if (hbmp) {
+                DeleteObject(hbmp);
+                hbmp = NULL;
+            }
+            dib_bits = NULL;
+            BITMAPINFO bmi;
+            memset(&bmi, 0, sizeof(bmi));
+            bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB;
+            hbmp = CreateDIBSection(hdc_screen, &bmi, DIB_RGB_COLORS, &dib_bits, NULL, 0);
+            if (hbmp && dib_bits) {
+                old_obj = SelectObject(hdc_mem, hbmp);
+                dib_w = w;
+                dib_h = h;
+            } else {
+                if (hbmp) { DeleteObject(hbmp); hbmp = NULL; }
+                dib_bits = NULL;
+                dib_w = 0;
+                dib_h = 0;
+            }
+        }
 
-            if (got == 1 && au.len > 0) {
-                uint8_t vh[16];
-                put_u64_le(vh + 0, t0);
-                put_u32_le(vh + 8, (uint32_t)(1000000u / (uint32_t)fps));
-                put_u16_le(vh + 12, (uint16_t)fw);
-                put_u16_le(vh + 14, (uint16_t)fh);
+        uint64_t t0 = qpc_us(app->qpc_freq);
+        if (hdc_screen && hdc_mem && hbmp && dib_bits) {
+            BOOL ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, mon.x, mon.y, SRCCOPY | CAPTUREBLT);
+            if (!ok) {
+                ok = BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, mon.x, mon.y, SRCCOPY);
+            }
+            if (ok) {
+                draw_cursor_on_dc(hdc_mem, &mon);
+                EnterCriticalSection(&app->state_cs);
+                int got = 0;
+                int out_w = app->enc_w > 0 ? app->enc_w : w;
+                int out_h = app->enc_h > 0 ? app->enc_h : h;
+                if (app->enc) {
+                    got = nex_win_encoder_encode_bgra(app->enc, (const uint8_t *)dib_bits, w * 4, w, h, t0, force_idr, &au);
+                }
+                LeaveCriticalSection(&app->state_cs);
 
-                uint16_t flags = NEX_VIDEO_CODEC_H264;
-                if (au.is_idr) flags |= NEX_VIDEO_FLAG_IDR;
-                ipc_send(app, NEX_IPC_VIDEO_AU, flags, vh, sizeof(vh), au.data, au.len);
+                if (got == 1 && au.len > 0) {
+                    uint8_t vh[16];
+                    put_u64_le(vh + 0, t0);
+                    put_u32_le(vh + 8, (uint32_t)(1000000u / (uint32_t)fps));
+                    put_u16_le(vh + 12, (uint16_t)out_w);
+                    put_u16_le(vh + 14, (uint16_t)out_h);
+
+                    uint16_t flags = NEX_VIDEO_CODEC_H264;
+                    if (au.is_idr) flags |= NEX_VIDEO_FLAG_IDR;
+                    ipc_send(app, NEX_IPC_VIDEO_AU, flags, vh, sizeof(vh), au.data, au.len);
+                }
             }
         }
 
@@ -442,6 +517,10 @@ static DWORD WINAPI capture_thread_proc(LPVOID arg) {
         }
     }
 
+    if (hdc_mem && old_obj) SelectObject(hdc_mem, old_obj);
+    if (hbmp) DeleteObject(hbmp);
+    if (hdc_mem) DeleteDC(hdc_mem);
+    if (hdc_screen) ReleaseDC(NULL, hdc_screen);
     nex_win_au_free(&au);
     return 0;
 }
@@ -664,8 +743,10 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
     const char *js = (const char *)payload;
     switch (msg_type) {
         case NEX_IPC_INIT: {
-            int64_t fps = 30, br = 4000000;
+            int64_t req_w = 0, req_h = 0, fps = 30, br = 4000000;
             char disp_id[64] = "";
+            json_get_int(js, len, "width", &req_w);
+            json_get_int(js, len, "height", &req_h);
             json_get_int(js, len, "max_fps", &fps);
             json_get_int(js, len, "bitrate_bps", &br);
             json_get_string(js, len, "display_id", disp_id, sizeof(disp_id));
@@ -675,15 +756,24 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
             collect_monitors(&app->monitors);
             const nex_monitor_t *mon = pick_monitor(&app->monitors, disp_id);
 
+            int ew = (req_w > 0) ? (int)req_w : mon->w;
+            int eh = (req_h > 0) ? (int)req_h : mon->h;
+            if (ew < 64) ew = 64;
+            if (eh < 64) eh = 64;
+            if (ew & 1) ew++;
+            if (eh & 1) eh++;
+
             EnterCriticalSection(&app->state_cs);
             app->active_mon = *mon;
+            app->enc_w = ew;
+            app->enc_h = eh;
             app->max_fps = (int)fps;
             app->bitrate_bps = (uint32_t)br;
             app->force_idr = 1;
             if (app->enc) {
-                nex_win_encoder_reconfigure(app->enc, mon->w, mon->h, (int)fps, (uint32_t)br);
+                nex_win_encoder_reconfigure(app->enc, ew, eh, (int)fps, (uint32_t)br);
             } else {
-                app->enc = nex_win_encoder_create(mon->w, mon->h, (int)fps, (uint32_t)br);
+                app->enc = nex_win_encoder_create(ew, eh, (int)fps, (uint32_t)br);
             }
             int enc_ok = app->enc != NULL;
             if (enc_ok && !app->cap_thread) {
@@ -724,8 +814,34 @@ static int handle_ipc_frame(nex_win_app_t *app, uint8_t msg_type, const uint8_t 
             *should_stop = 1;
             break;
 
-        case NEX_IPC_RESIZE:
+        case NEX_IPC_RESIZE: {
+            int64_t rw = 0, rh = 0;
+            json_get_int(js, len, "width", &rw);
+            json_get_int(js, len, "height", &rh);
+            if (rw > 0 && rh > 0) {
+                if (rw < 64) rw = 64;
+                if (rh < 64) rh = 64;
+                if (rw & 1) rw++;
+                if (rh & 1) rh++;
+                EnterCriticalSection(&app->state_cs);
+                app->enc_w = (int)rw;
+                app->enc_h = (int)rh;
+                app->force_idr = 1;
+                if (app->enc) {
+                    nex_win_encoder_reconfigure(app->enc, (int)rw, (int)rh, app->max_fps, app->bitrate_bps);
+                }
+                int lw = app->active_mon.w > 0 ? app->active_mon.w : (int)rw;
+                int lh = app->active_mon.h > 0 ? app->active_mon.h : (int)rh;
+                LeaveCriticalSection(&app->state_cs);
+
+                char gjson[256];
+                int gn = snprintf(gjson, sizeof(gjson),
+                                  "{\"logical_width\":%d,\"logical_height\":%d,\"scale_factor\":1}",
+                                  lw, lh);
+                if (gn > 0) ipc_send(app, NEX_IPC_GEOMETRY_CHANGED, 0, NULL, 0, gjson, (size_t)gn);
+            }
             break;
+        }
 
         case NEX_IPC_SET_BITRATE:
             if (len >= 4) {

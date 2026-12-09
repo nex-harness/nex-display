@@ -35,6 +35,15 @@ final class DisplayIPCServer {
             )
             self.sendToActiveClient(frame)
         }
+        self.engine.onStreamError = { [weak self] code, message, fatal in
+            guard let self = self else { return }
+            let frame = NexIPCWire.encodeJSONFrame(type: .error, object: [
+                "code": code,
+                "message": message,
+                "fatal": fatal,
+            ])
+            self.sendToActiveClient(frame)
+        }
     }
 
     func startListening() throws {
