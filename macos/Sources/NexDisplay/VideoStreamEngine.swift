@@ -26,10 +26,10 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private var paused: Bool = false
     private var forceNextIDR: Bool = true
     private var wantsStreaming: Bool = false
-    private var needsRestartOnUnlock: Bool = false
+    private var needsRestart: Bool = false
     private var displaySleepAssertionID: IOPMAssertionID = 0
+    private var lastPixelBuffer: CVPixelBuffer?
     private var startTimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds
-    private var distObservers: [NSObjectProtocol] = []
     private var wsObservers: [NSObjectProtocol] = []
 
     var onEncodedAU: ((_ codec: String, _ isIDR: Bool, _ ptsUs: UInt64, _ durationUs: UInt32, _ width: UInt16, _ height: UInt16, _ annexB: Data) -> Void)?
@@ -37,18 +37,6 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
 
     override init() {
         super.init()
-        let dnc = DistributedNotificationCenter.default()
-        distObservers.append(
-            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: nil) { [weak self] _ in
-                self?.handleScreenLocked()
-            }
-        )
-        distObservers.append(
-            dnc.addObserver(forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: nil) { [weak self] _ in
-                self?.scheduleRestartIfNeeded()
-            }
-        )
-
         let wnc = NSWorkspace.shared.notificationCenter
         wsObservers.append(
             wnc.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: nil) { [weak self] _ in
@@ -63,18 +51,14 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     deinit {
-        let dnc = DistributedNotificationCenter.default()
-        for obs in distObservers { dnc.removeObserver(obs) }
         let wnc = NSWorkspace.shared.notificationCenter
         for obs in wsObservers { wnc.removeObserver(obs) }
         releaseDisplaySleepAssertion()
     }
 
-    static func isScreenLocked() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else {
-            return false
-        }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    private func wakeDisplayIfAsleep() {
+        var aid: IOPMAssertionID = 0
+        IOPMAssertionDeclareUserActivity("NexDisplay wake display" as CFString, kIOPMUserActiveLocal, &aid)
     }
 
     private func acquireDisplaySleepAssertion() {
@@ -113,23 +97,11 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
 
-    private func handleScreenLocked() {
-        let (shouldNotify, cb) = stateLock.withLock { () -> (Bool, ((String, String, Bool) -> Void)?) in
-            guard wantsStreaming else { return (false, nil) }
-            needsRestartOnUnlock = true
-            return (!paused, onStreamError)
-        }
-        if shouldNotify {
-            cb?("screen_locked", "macOS screen is locked; unlock Mac to resume display streaming", false)
-        }
-    }
-
     private func scheduleRestartIfNeeded() {
         DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
-            guard !Self.isScreenLocked() else { return }
             let params = self.stateLock.withLock { () -> (String?, String, Int, Int, Int, Int, Bool)? in
-                guard self.wantsStreaming, (self.needsRestartOnUnlock || self.scStream == nil) else {
+                guard self.wantsStreaming, (self.needsRestart || self.scStream == nil) else {
                     return nil
                 }
                 return (self.activeDisplayID, self.activeCodec, self.fps, self.bitrateBps, self.requestedWidth, self.requestedHeight, self.paused)
@@ -176,7 +148,7 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let effBitrate = max(500_000, bitrateBps > 0 ? max(bitrateBps, defaultBitrate) : defaultBitrate)
 
-        let errCb: ((String, String, Bool) -> Void)? = stateLock.withLock {
+        stateLock.withLock {
             self.activeDisplayID = displayID
             self.activeCodec = normCodec
             self.requestedWidth = width
@@ -188,21 +160,13 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             self.paused = startPaused
             self.forceNextIDR = true
             self.wantsStreaming = true
-            self.needsRestartOnUnlock = false
+            self.needsRestart = false
             self.startTimeNs = DispatchTime.now().uptimeNanoseconds
-            return self.onStreamError
         }
 
         if !startPaused {
+            wakeDisplayIfAsleep()
             acquireDisplaySleepAssertion()
-        }
-
-        if Self.isScreenLocked() {
-            stateLock.withLock {
-                self.needsRestartOnUnlock = true
-            }
-            errCb?("screen_locked", "macOS screen is locked; unlock Mac to resume display streaming", false)
-            return
         }
 
         setupVideoToolbox(width: alignedW, height: alignedH, codec: normCodec, fps: clampedFPS, bitrate: effBitrate)
@@ -230,14 +194,10 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             } catch {
                 fputs("NexDisplay SCStream start failed: \(error)\n", stderr)
                 let cb = self.stateLock.withLock { () -> ((String, String, Bool) -> Void)? in
-                    self.needsRestartOnUnlock = true
+                    self.needsRestart = true
                     return self.onStreamError
                 }
-                if Self.isScreenLocked() {
-                    cb?("screen_locked", "macOS screen is locked; unlock Mac to resume display streaming", false)
-                } else {
-                    cb?("stream_start_failed", error.localizedDescription, false)
-                }
+                cb?("stream_start_failed", error.localizedDescription, false)
             }
         }
     }
@@ -245,14 +205,15 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     private func setStream(_ stream: SCStream) {
         stateLock.withLock {
             self.scStream = stream
-            self.needsRestartOnUnlock = false
+            self.needsRestart = false
         }
     }
 
     func stop() {
         stateLock.lock()
         wantsStreaming = false
-        needsRestartOnUnlock = false
+        needsRestart = false
+        lastPixelBuffer = nil
         let stream = scStream
         scStream = nil
         let vt = vtSession
@@ -270,18 +231,27 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func setPaused(_ p: Bool) {
-        let needRestart = stateLock.withLock { () -> Bool in
+        let (needRestart, cachedPB) = stateLock.withLock { () -> (Bool, CVPixelBuffer?) in
             paused = p
             if !p {
                 forceNextIDR = true
-                return wantsStreaming && (needsRestartOnUnlock || scStream == nil)
+                let restart = wantsStreaming && (needsRestart || scStream == nil)
+                return (restart, lastPixelBuffer)
             }
-            return false
+            return (false, nil)
         }
         if p {
             releaseDisplaySleepAssertion()
         } else {
+            wakeDisplayIfAsleep()
             acquireDisplaySleepAssertion()
+            if let pb = cachedPB {
+                videoQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
+                    self.encodeFrame(pixelBuffer: pb, pts: nowPts, forceIDR: true)
+                }
+            }
             if needRestart {
                 scheduleRestartIfNeeded()
             }
@@ -289,9 +259,17 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func requestIDR() {
-        stateLock.lock()
-        forceNextIDR = true
-        stateLock.unlock()
+        let (shouldEncodeNow, cachedPB) = stateLock.withLock { () -> (Bool, CVPixelBuffer?) in
+            forceNextIDR = true
+            return (!paused, lastPixelBuffer)
+        }
+        if shouldEncodeNow, let pb = cachedPB {
+            videoQueue.async { [weak self] in
+                guard let self = self else { return }
+                let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
+                self.encodeFrame(pixelBuffer: pb, pts: nowPts, forceIDR: true)
+            }
+        }
     }
 
     func setBitrate(_ bps: Int) {
@@ -364,34 +342,25 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
                 scStream = nil
             }
             if wantsStreaming {
-                needsRestartOnUnlock = true
+                needsRestart = true
             }
             return wantsStreaming ? onStreamError : nil
         }
-        if Self.isScreenLocked() {
-            cb?("screen_locked", "macOS screen is locked; unlock Mac to resume display streaming", false)
-        } else {
-            cb?("stream_interrupted", error.localizedDescription, false)
-        }
+        cb?("stream_interrupted", error.localizedDescription, false)
+        scheduleRestartIfNeeded()
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, CMSampleBufferIsValid(sampleBuffer),
-              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
-        else { return }
-
-        stateLock.lock()
-        let isPaused = paused
-        let vt = vtSession
-        let wantIDR = forceNextIDR
-        if wantIDR { forceNextIDR = false }
-        let curFPS = fps
-        stateLock.unlock()
-
+    private func encodeFrame(pixelBuffer: CVPixelBuffer, pts: CMTime, forceIDR: Bool) {
+        let (isPaused, vt, wantIDR, curFPS) = stateLock.withLock { () -> (Bool, VTCompressionSession?, Bool, Int) in
+            let want = forceIDR || forceNextIDR
+            if !paused && want {
+                forceNextIDR = false
+            }
+            return (paused, vtSession, want, fps)
+        }
         if isPaused { return }
         guard let vt = vt else { return }
 
-        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let dur = CMTime(value: 1, timescale: CMTimeScale(max(1, curFPS)))
         var frameProps: CFDictionary? = nil
         if wantIDR {
@@ -399,6 +368,21 @@ final class VideoStreamEngine: NSObject, SCStreamOutput, SCStreamDelegate {
             frameProps = dict as CFDictionary
         }
         VTCompressionSessionEncodeFrame(vt, imageBuffer: pixelBuffer, presentationTimeStamp: pts, duration: dur, frameProperties: frameProps, sourceFrameRefcon: nil, infoFlagsOut: nil)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, CMSampleBufferIsValid(sampleBuffer),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer)
+        else { return }
+
+        let isPaused = stateLock.withLock { () -> Bool in
+            self.lastPixelBuffer = pixelBuffer
+            return paused
+        }
+        if isPaused { return }
+
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        encodeFrame(pixelBuffer: pixelBuffer, pts: pts, forceIDR: false)
     }
 
     fileprivate func handleEncodedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
